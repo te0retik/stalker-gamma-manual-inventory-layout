@@ -1,0 +1,114 @@
+name: check
+
+# Every push to main and every pull request: lint + tests, then the mod archive.
+# A release with that archive is published in two cases only:
+#   * a tag like v0.1.0 is pushed;
+#   * the workflow is started by hand (Actions -> check -> Run workflow) with the
+#     tag to release; the tag is created on the selected commit if it does not exist.
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Tag to release, e.g. v0.1.0 (created on this commit if missing)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' && github.event_name != 'workflow_dispatch' }}
+
+env:
+  # Empty unless this run publishes a release
+  RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || (github.ref_type == 'tag' && github.ref_name || '') }}
+
+jobs:
+  check:
+    name: Lint and tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install LuaJIT and luacheck
+        run: sudo apt-get update && sudo apt-get install -y luajit lua-check
+
+      - name: Lint and test
+        run: make check
+
+  build:
+    name: Build the mod archive
+    needs: check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # tags, for the version in the archive name
+
+      - name: Package the mod
+        run: |
+          set -euo pipefail
+          if [ -n "$RELEASE_TAG" ]; then
+            if ! [[ "$RELEASE_TAG" =~ ^v[0-9][0-9A-Za-z._-]*$ ]]; then
+              echo "::error::Release tag must look like v0.1.0, got '$RELEASE_TAG'"
+              exit 1
+            fi
+            make package VERSION="$RELEASE_TAG"
+          else
+            make package
+          fi
+
+      - name: Check the archive layout
+        run: |
+          set -euo pipefail
+          zip="$(ls dist/*.zip)"
+          unzip -l "$zip"
+          for f in \
+            gamedata/scripts/zzzz_manual_inv_layout_mcm.script \
+            gamedata/configs/ui/ui_manual_inv_layout.xml \
+            gamedata/configs/ui/textures_descr/ui_manual_inv_layout.xml \
+            gamedata/textures/ui/ui_manual_inv_layout.dds \
+            gamedata/configs/text/eng/ui_st_manual_inv_layout.xml \
+            gamedata/configs/text/rus/ui_st_manual_inv_layout.xml
+          do
+            unzip -l "$zip" "$f" > /dev/null || { echo "missing in archive: $f"; exit 1; }
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: manual-inventory-layout
+          path: dist/*.zip
+          if-no-files-found: error
+
+  release:
+    name: Publish the release
+    if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: manual-inventory-layout
+          path: dist
+
+      - name: Create the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          prerelease=""
+          case "$RELEASE_TAG" in *-*) prerelease="--prerelease" ;; esac
+          # --target only matters for a manual run with a tag that does not exist yet
+          gh release create "$RELEASE_TAG" dist/*.zip \
+            --title "Manual Inventory Layout $RELEASE_TAG" \
+            --generate-notes \
+            --target "$GITHUB_SHA" \
+            $prerelease

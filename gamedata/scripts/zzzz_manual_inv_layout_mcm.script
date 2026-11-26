@@ -1,0 +1,1461 @@
+--[[
+	Manual Inventory Layout (Tarkov-style manual placement, no grid size limit)
+	==========================================================================
+
+	What it does
+	  * Every item in your backpack keeps its position between inventory openings
+	    and between saves.
+	  * Drag an item onto an EMPTY spot of your backpack to move it there.
+	    Dropping onto ANOTHER item works as before (load ammo, charge, attach...).
+	  * While dragging, the target cells are highlighted: green = free,
+	    red = blocked by another item.
+	  * Items you drag in from a stash / corpse / equipment slot land where you
+	    drop them (if there is room).
+	  * New items take the first free gap (or go to the end, see MCM).
+	  * Sorting tab filter: other items can be dimmed instead of hidden, and the
+	    selected items can stay in place or be shown at the top (temporary view).
+	  * The capacity is still limited by weight only, the grid grows downwards.
+
+	How it works
+	  Wraps utils_ui.UICellContainer Reinit / AddItem / On_Drag for the player's
+	  backpack containers of the inventory UI only ("actor_bag" and optionally
+	  "actor_trade_bag"), utils_ui.UICellItem.Update (dimming), and
+	  ui_inventory.UIInventory ParseInventory / LMode_PutAll (filter dimming).
+	  No vanilla / G.A.M.M.A. file is replaced.
+
+	Lifecycle (who calls what, in order)
+	  1. Script load (game start, before any save is loaded). The file body runs
+	     once: it forces the scripts it sits on top of to load first, then
+	     replaces the UICellContainer / UICellItem / UIInventory methods with
+	     its wrappers. Nothing else happens here; cfg holds the defaults.
+	  2. on_mcm_load()        - MCM asks for the option list while building its menu.
+	  3. on_game_start()      - the game calls it once per game session; registers
+	     the callbacks below and the context menu option.
+	  4. load_state(m_data)   - a save is loaded: `layout` is restored from it.
+	  5. actor_on_first_update() - first frame in the level: MCM values are read
+	     into cfg, and the wrappers are checked (another mod may have replaced them).
+	     on_option_change -> load_settings() repeats the first part whenever MCM
+	     settings are applied.
+	  6. Inventory opened / refreshed (any number of times):
+	       UIInventory:ParseInventory  -> list of items (filter ignored when dimming)
+	       UICellContainer:Reinit      -> mine.Reinit: picks the mode for this pass
+	                                      (native / saved layout / temporary filter view)
+	         UICellContainer:AddItem   -> mine.AddItem for every item: place_item()
+	                                      chooses the cell, record_cell() remembers it
+	       UICellItem:Update           -> CI.Update: dims items outside the filter
+	     Items that arrive while the inventory stays open (looting, unequipping)
+	     come through AddItem alone, without Reinit.
+	  7. Dragging (every frame, from UICellContainer:Update):
+	       On_Drag(idx, tg, true)  with idx  -> drag starts: calibration is reset
+	       On_Drag(false, tg)                -> each frame: update_preview()
+	       On_Drag(false, 0, true)           -> drop: handle_drop() moves the cell or
+	                                            leaves a `pending` target, then the
+	                                            inventory's own drop logic runs
+	  8. save_state(m_data)   - the game saves: `layout` is pruned and stored.
+	  State that lives between these steps: `layout` and `pending` (this script),
+	  cc.mil_state (per container, see state()), `preview` (current drag).
+
+	Saved data: m_data.manual_inv_layout = { v = 1, bags = { [bag] = { [item_id] = { row, col, section } } } }
+
+	Optional dependencies
+	  * MCM (ui_mcm)                      - settings menu
+	  * custom_functor_autoinject         - "Reset backpack layout" context menu option
+--]]
+
+-------------------------------------------------------------------------------
+-- Load order: make sure the scripts we sit on top of have already applied
+-- their own patches, so our wrappers end up as the outermost ones.
+-------------------------------------------------------------------------------
+-- (reading a script's name makes the game load that script now)
+local _ = {
+	utils_ui, ui_inventory,
+	aaa_rax_icon_override_mcm,  -- G.A.M.M.A. icon overrides
+	zzz_rax_sortingplus_mcm,    -- SortingPlus
+	zzz_ray_sortingplus_mcm,    -- Inventory Open Lag Reducer
+	utils_ui_patch_scrollFix,   -- Razfarg's Scroll Fix
+}
+
+local MOD_ID     = "manual_inv_layout"
+local SAVE_KEY   = "manual_inv_layout"
+local PENDING_MS = 3000   -- how long a "drop here" target waits for the item to arrive
+local MAX_ROW    = 1000   -- sanity limit for saved rows
+local BIG        = 100000 -- probe size used for cursor hit tests
+
+local cfg = {
+	enabled        = true,  -- master switch
+	trade_bag      = true,  -- also manage the player's bag in the trade window
+	append_new     = false, -- new items go below everything instead of the first free gap
+	drop_to_cursor = true,  -- items dragged in from other containers land under the cursor
+	preview        = true,  -- highlight target cells while dragging
+	filter_dim     = true,  -- sorting tab filter dims the other items instead of hiding them
+	filter_top     = false, -- sorting tab filter shows the selected items at the top (temporary view)
+	fast_hit       = true,  -- cursor -> cell by arithmetic (calibrated once per drag) instead of probe scans
+	debug          = false, -- console logging
+	reset_button   = true,  -- "reset layout" button to the right of the sorting tabs
+	-- Colours (0..255): drag preview cells and the opacity of items dimmed by the filter
+	-- Defaults are the game's own highlight colours (utils_ui: clr_list_hl "green",
+	-- clr_list "red" with the opacity of the "blue" highlight)
+	free_r = 100,  free_g = 255,  free_b = 150,  free_a = 30,   -- cell the item will occupy
+	block_r = 255, block_g = 50,  block_b = 50,  block_a = 40,  -- cell that prevents the drop
+	dim_alpha = 70, -- the game's own "hide" colour has the same opacity
+}
+
+-- One reusable vector for SetWndPos / SetWndSize (the engine copies the value)
+local _v = vector2()
+local function V(x, y)
+	return _v:set(x, y)
+end
+
+-- `layout` is the only persistent state: filled by record_cell() whenever a cell
+-- gets a position, read by place_item() / build_reservations(), written to the
+-- save in save_state() and replaced in load_state().
+-- `pending` lives for one drop: handle_drop() writes it, place_item() consumes it
+-- when the engine has moved the item and the inventory adds it to the bag.
+local layout  = {} -- [bag_id] = { [item_id] = { row, col, section } }
+local pending = {} -- [item_id] = { bag = bag_id, r = row, c = col, t = time }
+
+local snd_move = sound_object([[interface\inv_ruck]])
+
+local DIM_ALPHA_GAME = 70 -- alpha of clr_list["hide"] in utils_ui
+local CLR_FREE, CLR_BLOCK, CLR_DIM, CLR_DIM_SHADOW
+
+local function byte(v, def)
+	v = tonumber(v) or def
+	return math.max(0, math.min(255, math.floor(v + 0.5)))
+end
+
+-- Colours are built from the settings (MCM); the preview overlays compare the
+-- colour value itself, so a change is picked up on the next frame.
+-- Called at script load (defaults) and from load_settings() after every MCM change.
+local function rebuild_colors()
+	CLR_FREE  = GetARGB(byte(cfg.free_a, 30), byte(cfg.free_r, 100), byte(cfg.free_g, 255), byte(cfg.free_b, 150))
+	CLR_BLOCK = GetARGB(byte(cfg.block_a, 40), byte(cfg.block_r, 255), byte(cfg.block_g, 50), byte(cfg.block_b, 50))
+	local a = byte(cfg.dim_alpha, DIM_ALPHA_GAME)
+	CLR_DIM        = GetARGB(a, 255, 255, 255)
+	CLR_DIM_SHADOW = GetARGB(a, 20, 20, 20)
+end
+rebuild_colors()
+local PREVIEW_TEXTURE = "ui_inGame2_white_rect"
+
+-- Current drag preview: source/target containers and a cache key
+local preview = { active = false, src = nil, cc = nil, last = nil }
+
+local function log(fmt, ...)
+	if cfg.debug then
+		printf("[MIL] " .. fmt, ...)
+	end
+end
+
+local function err(fmt, ...)
+	printf("! [MIL] " .. fmt, ...)
+end
+
+-------------------------------------------------------------------------------
+-- Container helpers
+-------------------------------------------------------------------------------
+local managed_ids = { actor_bag = "always", actor_trade_bag = "trade_bag" }
+
+-- The player's backpack containers of the main inventory UI (ui_inventory.UIInventory),
+-- regardless of settings
+local function is_actor_bag(cc)
+	if not managed_ids[cc.ID] or cc.showcase or cc.manual then
+		return false
+	end
+	local owner = cc.owner
+	return owner ~= nil and owner.CC ~= nil and owner.IMode_ResetInventories ~= nil
+end
+
+local function is_managed(cc)
+	if not cfg.enabled then
+		return false
+	end
+	local rule = managed_ids[cc.ID]
+	if rule ~= "always" and not cfg[rule] then
+		return false
+	end
+	return is_actor_bag(cc)
+end
+
+-- Per-container state, created on first use and kept for as long as the
+-- container object lives (the inventory UI is created once per game session):
+--   res / resgrid / res_max - reservations, rebuilt by every Reinit
+--   native   - true only during a Reinit that lets the game's sorter lay the bag out
+--   temp     - this Reinit built the temporary "selected at the top" view
+--   top_end  - last row of the selected items in that view
+--   probe / origin - cursor hit-test window and its calibration (reset per drag)
+--   ov / ovs - drag preview overlays (created lazily, never destroyed)
+local function state(cc)
+	local st = cc.mil_state
+	if not st then
+		st = { res = {}, resgrid = {}, res_max = 0, native = false, temp = false, top_end = 0, probe = false }
+		cc.mil_state = st
+	end
+	return st
+end
+
+-------------------------------------------------------------------------------
+-- Sorting tab filter (UIInventory.possible_kind, set by UIInventory:On_Sort)
+-------------------------------------------------------------------------------
+local function filter_kinds(owner)
+	local pk = owner and owner.possible_kind
+	if pk and not pk["s_all"] then
+		return pk
+	end
+end
+
+local function kind_of(sec)
+	return SYS_GetParam(0, sec, "kind") or "na"
+end
+
+-- Item does not match the active filter and is shown dimmed
+local function is_dimmed(owner, sec)
+	if not cfg.filter_dim then
+		return false
+	end
+	local pk = filter_kinds(owner)
+	return pk ~= nil and not pk[kind_of(sec)]
+end
+
+-- "Selected items at the top" view: a temporary layout, nothing is saved or moved
+local function is_temp_view(cc)
+	return cfg.filter_top and filter_kinds(cc.owner) ~= nil
+end
+
+-- Item footprint in cells. utils_xml.get_item_axis is patched by the
+-- G.A.M.M.A. icon override, so this matches what the inventory draws.
+local function item_wh(sec)
+	local w, h
+	local axis = utils_xml.get_item_axis and utils_xml.get_item_axis(sec, 1)
+	if type(axis) == "table" then
+		w, h = axis.w, axis.h
+	end
+	if not (w and w > 0) then
+		w = SYS_GetParam(2, sec, "inv_grid_width", 1) or 1
+	end
+	if not (h and h > 0) then
+		h = SYS_GetParam(2, sec, "inv_grid_height", 1) or 1
+	end
+	return math.floor(w + 0.5), math.floor(h + 0.5)
+end
+
+local function clamp_col(c, w, cols)
+	local maxc = cols - w + 1
+	if maxc < 1 then maxc = 1 end
+	if c > maxc then c = maxc end
+	if c < 1 then c = 1 end
+	return c
+end
+
+local function ensure_rows(cc, n)
+	while #cc.grid < n do
+		cc:Grow()
+	end
+end
+
+local function recompute_row_end(cc)
+	local last = 0
+	for r = #cc.grid, 1, -1 do
+		local row = cc.grid[r]
+		if row then
+			for c = 1, cc.cols do
+				if row[c] == false then
+					last = r
+					break
+				end
+			end
+		end
+		if last > 0 then
+			break
+		end
+	end
+	cc.row_end = last
+end
+
+-------------------------------------------------------------------------------
+-- Reservations: saved spots of items that are not placed (yet).
+-- Keeps new items from stealing the spot of an item that is added later in
+-- the same Reinit, or of an item hidden by the sorting tab filter.
+-------------------------------------------------------------------------------
+local function res_clear(st)
+	st.res = {}
+	st.resgrid = {}
+	st.res_max = 0
+end
+
+local function res_add(st, id, r, c, w, h)
+	if st.res[id] then
+		return
+	end
+	st.res[id] = { r, c, w, h }
+	for rr = r, r + h - 1 do
+		local row = st.resgrid[rr]
+		if not row then
+			row = {}
+			st.resgrid[rr] = row
+		end
+		for cl = c, c + w - 1 do
+			row[cl] = (row[cl] or 0) + 1
+		end
+	end
+	if r + h - 1 > st.res_max then
+		st.res_max = r + h - 1
+	end
+end
+
+local function res_remove(st, id)
+	local t = st.res[id]
+	if not t then
+		return
+	end
+	st.res[id] = nil
+	local r, c, w, h = t[1], t[2], t[3], t[4]
+	for rr = r, r + h - 1 do
+		local row = st.resgrid[rr]
+		if row then
+			for cl = c, c + w - 1 do
+				local v = (row[cl] or 1) - 1
+				row[cl] = (v > 0) and v or nil
+			end
+		end
+	end
+end
+
+local function res_overlap(st, r, c, w, h)
+	for rr = r, r + h - 1 do
+		local row = st.resgrid[rr]
+		if row then
+			for cl = c, c + w - 1 do
+				if row[cl] then
+					return true
+				end
+			end
+		end
+	end
+	return false
+end
+
+-- Start of a Reinit with a saved layout: reserve the saved spot of every item
+-- the player still has, before any of them is added. Each item releases its own
+-- reservation in after_add() when it is placed.
+local function build_reservations(cc, st)
+	res_clear(st)
+	local t = layout[cc.ID]
+	if not (t and db.actor) then
+		return
+	end
+	db.actor:iterate_ruck(function(_, obj)
+		local id = obj:id()
+		local p = t[id]
+		if p and p[3] == obj:section() and p[1] >= 1 and p[1] <= MAX_ROW then
+			local w, h = item_wh(p[3])
+			res_add(st, id, p[1], clamp_col(p[2], w, cc.cols), w, h)
+		end
+	end, nil)
+end
+
+-------------------------------------------------------------------------------
+-- Saved positions
+-------------------------------------------------------------------------------
+-- Read side of `layout`: used by place_item() while a bag is being filled.
+local function get_saved(bag, id, sec)
+	local t = layout[bag]
+	local p = t and t[id]
+	if p then
+		if p[3] == sec and p[1] >= 1 and p[1] <= MAX_ROW then
+			return p[1], p[2]
+		end
+		t[id] = nil -- id was reused by another item, or garbage
+	end
+end
+
+-- Write side of `layout`: called after an item was added (after_add) and after
+-- a manual move (move_cell). Stacked children share the position of their cell.
+local function record_cell(cc, ci)
+	if not (ci and ci.ID and ci.area and ci.section) then
+		return
+	end
+	local t = layout[cc.ID]
+	if not t then
+		t = {}
+		layout[cc.ID] = t
+	end
+	local a = ci.area
+	t[ci.ID] = { a.y, a.x, ci.section }
+	if ci.childs then
+		for cid, _ in pairs(ci.childs) do
+			t[cid] = { a.y, a.x, ci.section }
+		end
+	end
+end
+
+-------------------------------------------------------------------------------
+-- Placement of a new cell (replaces FindFreeCell for managed bags)
+-------------------------------------------------------------------------------
+
+-- nil if the w x h rectangle at (r, c) is free, otherwise the right-most column
+-- that blocks it (so the search can jump past it). Rows must exist.
+local function first_block(cc, st, r, c, w, h, respect_res)
+	local grid, resgrid = cc.grid, st.resgrid
+	for cl = c + w - 1, c, -1 do
+		for rr = r, r + h - 1 do
+			if grid[rr][cl] == false then
+				return cl
+			end
+			if respect_res then
+				local rrow = resgrid[rr]
+				if rrow and rrow[cl] then
+					return cl
+				end
+			end
+		end
+	end
+end
+
+-- First free spot from row "start" (left to right, top to bottom)
+local function scan_free(cc, st, w, h, start, last, respect_res)
+	local maxc = cc.cols - w + 1
+	for rr = start, last do
+		ensure_rows(cc, rr + h - 1)
+		local cl = 1
+		while cl <= maxc do
+			local b = first_block(cc, st, rr, cl, w, h, respect_res)
+			if not b then
+				return rr, cl
+			end
+			cl = b + 1
+		end
+	end
+end
+
+local function try_take(cc, st, r, c, w, h, respect_res)
+	if r < 1 or r > MAX_ROW then
+		return
+	end
+	ensure_rows(cc, r + h - 1)
+	if not first_block(cc, st, r, c, w, h, respect_res) then
+		return cc:TakeRoom(r, c, w, h)
+	end
+end
+
+-- Chooses the cell for one item; called from mine.AddItem (via add_with) both
+-- during a Reinit and when an item arrives while the inventory is open.
+local function place_item(cc, obj, sec)
+	local w, h = item_wh(sec)
+	if w > cc.cols then
+		return false -- same as vanilla: icon wider than the bag is not shown
+	end
+
+	local st = state(cc)
+	local id = obj:id()
+
+	-- 1. Explicit drop target (item dragged in from another container)
+	local p = pending[id]
+	if p then
+		pending[id] = nil
+		if p.bag == cc.ID and (time_global() - p.t) <= PENDING_MS then
+			local area = try_take(cc, st, p.r, clamp_col(p.c, w, cc.cols), w, h, true)
+			if area then
+				log("place %s [%s] at drop target %s,%s", id, sec, area.y, area.x)
+				return area
+			end
+		end
+	end
+
+	-- 2. Remembered position
+	local r, c = get_saved(cc.ID, id, sec)
+	if r then
+		local area = try_take(cc, st, r, clamp_col(c, w, cc.cols), w, h, false)
+		if area then
+			return area
+		end
+		log("saved spot %s,%s of %s [%s] is taken", r, c, id, sec)
+	end
+
+	-- 3. First free spot that is not reserved by another item
+	local start = 1
+	if cfg.append_new then
+		start = math.max(cc.row_end, st.res_max) + 1
+	end
+	-- rows below row_end / res_max are always free, so the scan always succeeds
+	local last = math.max(#cc.grid, cc.row_end, st.res_max) + 1
+	local rr, cl = scan_free(cc, st, w, h, start, last, true)
+	if not rr then
+		rr, cl = last + 1, 1
+		ensure_rows(cc, rr + h - 1)
+	end
+	log("place %s [%s] at free spot %s,%s", id, sec, rr, cl)
+	return cc:TakeRoom(rr, cl, w, h)
+end
+
+-- Temporary "selected at the top" view: dimmed items go below the selected ones
+local function place_below_top(cc, _obj, sec)
+	local w, h = item_wh(sec)
+	if w > cc.cols then
+		return false
+	end
+	local st = state(cc)
+	local start = st.top_end + 1
+	local rr, cl = scan_free(cc, st, w, h, start, math.max(start, cc.row_end + 1), false)
+	if rr then
+		return cc:TakeRoom(rr, cl, w, h)
+	end
+	return false -- unreachable: the row after row_end is always free
+end
+
+-------------------------------------------------------------------------------
+-- Cursor -> cell
+--
+-- The script cannot read where the bag is on screen, so an invisible probe
+-- window is placed in the same coordinate space as the item cells (child of
+-- the scrolled static) and the engine is asked whether the cursor is over it.
+--
+-- Fast path: once per drag, binary-search the cursor position inside the bag
+-- with the probe (~90 engine calls), remember the bag origin, and from then on
+-- compute the cell from GetCursorPosition() arithmetically (O(1) per frame).
+-- The result is checked against the scan on drop; on mismatch the scan is used.
+--
+-- Scan path: slide the probe over the columns and the rows (O(C + R) calls).
+-------------------------------------------------------------------------------
+local function get_probe(cc)
+	local st = state(cc)
+	if not st.probe then
+		st.probe = cc.xml:InitStatic(cc.path .. ":st", cc.st)
+		st.probe:Show(false)
+	end
+	return st.probe
+end
+
+local function pitch(cc)
+	local ratio = utils_xml.screen_ratio()
+	return cc.grid_size * ratio + cc.grid_line, cc.grid_size + cc.grid_line -- column, row
+end
+
+local function cursor_cell_scan(cc)
+	local probe = get_probe(cc)
+	local cw, rh = pitch(cc)
+	local view_end = cc.scroll:GetCurrentScrollPos() + cc.scroll:GetHeight()
+	local max_rows = math.ceil(view_end / rh) + 2
+
+	probe:Show(true)
+
+	local col
+	for c = 1, cc.cols do
+		probe:SetWndPos(V((c - 1) * cw, 0))
+		probe:SetWndSize(V(cw, BIG))
+		if probe:IsCursorOverWindow() then
+			col = c
+			break
+		end
+	end
+
+	local row
+	for r = 1, max_rows do
+		probe:SetWndPos(V(0, (r - 1) * rh))
+		probe:SetWndSize(V(BIG, rh))
+		if probe:IsCursorOverWindow() then
+			row = r
+			break
+		end
+	end
+
+	probe:Show(false)
+
+	if row and not col then
+		col = cc.cols -- cursor is in the right margin of the bag
+	end
+	return row, col
+end
+
+-- Cursor coordinate inside the bag content along one axis (1 = x, 2 = y)
+local function probe_axis(probe, axis)
+	probe:SetWndPos(V(-BIG, -BIG))
+	probe:SetWndSize(V(2 * BIG, 2 * BIG))
+	if not probe:IsCursorOverWindow() then
+		return nil
+	end
+	local lo, hi = -BIG, BIG
+	for _ = 1, 22 do -- 2*BIG / 2^22 < 0.05 px
+		local mid = (lo + hi) * 0.5
+		if axis == 1 then
+			probe:SetWndSize(V(mid + BIG, 2 * BIG))
+		else
+			probe:SetWndSize(V(2 * BIG, mid + BIG))
+		end
+		if probe:IsCursorOverWindow() then
+			hi = mid
+		else
+			lo = mid
+		end
+	end
+	return (lo + hi) * 0.5
+end
+
+-- Once per drag (lazily, on the first frame that needs a cell): measure where the
+-- bag content is on screen. The result stays in st.origin until reset_calibration().
+local function calibrate(cc, st)
+	local probe = get_probe(cc)
+	probe:Show(true)
+	local x = probe_axis(probe, 1)
+	local y = x and probe_axis(probe, 2)
+	probe:Show(false)
+	if not (x and y) then
+		st.origin = false
+		log("cursor calibration failed for %s, using the probe scan", cc.ID)
+		return false
+	end
+	local cp = GetCursorPosition()
+	-- bag content origin on screen, with the scroll taken out
+	st.origin = { x = cp.x - x, y = cp.y - y + cc.scroll:GetCurrentScrollPos() }
+	return st.origin
+end
+
+-- row, col; or false when the fast path is not available
+local function cursor_cell_fast(cc)
+	local st = state(cc)
+	if st.fast_bad then
+		return false
+	end
+	local o = st.origin
+	if o == nil then
+		o = calibrate(cc, st)
+	end
+	if not o then
+		return false
+	end
+	local cp = GetCursorPosition()
+	local cw, rh = pitch(cc)
+	local c = math.floor((cp.x - o.x) / cw) + 1
+	local r = math.floor((cp.y - o.y + cc.scroll:GetCurrentScrollPos()) / rh) + 1
+	if c < 1 then c = 1 elseif c > cc.cols then c = cc.cols end
+	if r < 1 then r = 1 end
+	return r, c
+end
+
+local function cursor_cell(cc)
+	if cfg.fast_hit then
+		local r, c = cursor_cell_fast(cc)
+		if r then
+			return r, c
+		end
+	end
+	return cursor_cell_scan(cc)
+end
+
+-- Exact cell for a drop: the fast result is verified by the scan once
+local function cursor_cell_exact(cc)
+	local r, c = cursor_cell_scan(cc)
+	if cfg.fast_hit and r then
+		local fr, fc = cursor_cell_fast(cc)
+		if fr and (fr ~= r or fc ~= c) then
+			state(cc).fast_bad = true
+			err("fast cursor->cell mismatch in %s (%s,%s vs %s,%s), switching to the probe scan", cc.ID, fr, fc, r, c)
+		end
+	end
+	return r, c
+end
+
+-- Forget the calibration (new drag, re-layout)
+local function reset_calibration(gui)
+	if not (gui and gui.CC) then
+		return
+	end
+	for name in pairs(managed_ids) do
+		local cc = gui.CC[name]
+		local st = cc and cc.mil_state
+		if st then
+			st.origin = nil
+		end
+	end
+end
+
+local function cursor_over_other_cell(cc, skip_idx)
+	for idx, ci in pairs(cc.cell) do
+		if idx ~= skip_idx and ci:IsShown() and ci:IsCursorOverWindow() then
+			return true
+		end
+	end
+	return false
+end
+
+-------------------------------------------------------------------------------
+-- Moving a cell inside the bag
+-------------------------------------------------------------------------------
+local function position_cell(cc, ci)
+	local a = ci.area
+	local gs = ci.grid_size or cc.grid_size
+	local gl = ci.grid_line or cc.grid_line
+	local ratio = utils_xml.screen_ratio()
+	local x = ((a.x * gs) - gs) * ratio + gl * a.x
+	local y = ((a.y * gs) - gs) + gl * a.y
+	ci.cell:SetWndPos(V(x, y))
+	utils_xml.sync_element(ci.hl, ci.cell)
+end
+
+-- The actual rearrangement, called from handle_drop(): frees the old cells, takes
+-- the new ones, repositions the icon and records the position. No Reinit happens.
+local function move_cell(cc, ci, r, c)
+	local st = state(cc)
+	local a = ci.area
+	local w, h = a.w, a.h
+	c = clamp_col(c, w, cc.cols)
+	if r < 1 then
+		r = 1
+	end
+	if r > MAX_ROW or (r == a.y and c == a.x) then
+		return false
+	end
+
+	cc:FreeRoom(a.y, a.x, w, h)
+	ensure_rows(cc, r + h - 1)
+	if cc:IsFreeRoom(r, c, w, h) and not res_overlap(st, r, c, w, h) then
+		ci.area = cc:TakeRoom(r, c, w, h)
+		position_cell(cc, ci)
+		st.native = false
+		record_cell(cc, ci)
+		recompute_row_end(cc)
+		cc:Scroll_Reinit(true)
+		log("moved %s [%s] %s,%s -> %s,%s", ci.ID, ci.section, a.y, a.x, r, c)
+		return true
+	end
+
+	-- no room: put it back
+	cc:TakeRoom(a.y, a.x, w, h)
+	log("no room for %s [%s] at %s,%s", ci.ID, ci.section, r, c)
+	return false
+end
+
+local function find_target_bag(src)
+	local gui = src.owner
+	if not (gui and gui.CC) then
+		return
+	end
+	for _, name in ipairs({ "actor_bag", "actor_trade_bag" }) do
+		local cc = gui.CC[name]
+		if cc and cc.ID ~= src.ID and is_managed(cc) and cc:IsCursorOverWindow() then
+			return cc
+		end
+	end
+end
+
+-------------------------------------------------------------------------------
+-- Drag preview: translucent squares over the cells the item would take.
+-- Green = free, red = occupied by another item (or reserved by a hidden one).
+-- Also shown (red) while the cursor is over another item: the drop is then an
+-- interaction (load, attach...) or nothing, never a move to those cells.
+-------------------------------------------------------------------------------
+-- Overlay pool per bag. The Lua side remembers what each overlay shows, so
+-- only real changes are sent to the engine.
+local function overlay(cc, i, pw, ph)
+	local st = state(cc)
+	if not st.ov then
+		st.ov, st.ovs = {}, {}
+	end
+	local o, s = st.ov[i], st.ovs[i]
+	if not o then
+		o = cc.xml:InitStatic(cc.path .. ":st", cc.st)
+		o:InitTexture(PREVIEW_TEXTURE)
+		o:SetStretchTexture(true)
+		o:Show(false)
+		s = { shown = false }
+		st.ov[i], st.ovs[i] = o, s
+	end
+	if s.w ~= pw or s.h ~= ph then
+		o:SetWndSize(V(pw, ph))
+		s.w, s.h = pw, ph
+	end
+	return o, s
+end
+
+local function hide_overlays(cc, from)
+	local st = cc and cc.mil_state
+	if st and st.ov then
+		for i = from or 1, #st.ov do
+			local s = st.ovs[i]
+			if s.shown then
+				st.ov[i]:Show(false)
+				s.shown = false
+			end
+		end
+	end
+end
+
+local function hide_preview()
+	if preview.active then
+		hide_overlays(preview.cc)
+	end
+	preview.active, preview.src, preview.cc = false, nil, nil
+end
+
+local function show_preview(src, cc, r, c, w, h, own)
+	if preview.active and preview.cc and preview.cc.ID ~= cc.ID then
+		hide_overlays(preview.cc)
+	end
+
+	local st = state(cc)
+	local ratio = utils_xml.screen_ratio()
+	local gs, gl = cc.grid_size, cc.grid_line
+	local pw = gs * ratio
+	local n = 0
+	for rr = r, r + h - 1 do
+		local row = cc.grid[rr]
+		local rrow = st.resgrid[rr]
+		for cl = c, c + w - 1 do
+			local is_own = own and rr >= own.y and rr < own.y + own.h and cl >= own.x and cl < own.x + own.w
+			local blocked = (not is_own) and ((row and row[cl] == false) or (rrow and rrow[cl])) and true or false
+			n = n + 1
+			local o, os = overlay(cc, n, pw, gs)
+			o:SetWndPos(V(((cl * gs) - gs) * ratio + gl * cl, ((rr * gs) - gs) + gl * rr))
+			local clr = blocked and CLR_BLOCK or CLR_FREE
+			if os.clr ~= clr then
+				o:SetTextureColor(clr)
+				os.clr, os.blocked = clr, blocked
+			end
+			if not os.shown then
+				o:Show(true)
+				os.shown = true
+			end
+		end
+	end
+	hide_overlays(cc, n + 1)
+
+	preview.active, preview.src, preview.cc = true, src.ID, cc
+end
+
+-- Every frame while an item is being dragged (from mine.On_Drag). src is the
+-- container the drag started in; the preview may be drawn in another managed bag.
+local function update_preview(src)
+	local ci = src.cell[src.hold.idx]
+	if not (ci and ci.ID and ci.section and ci:IsShown()) then
+		hide_preview()
+		return
+	end
+
+	-- Which bag is under the cursor, and the footprint of the dragged item
+	local cc, w, h, own
+	if ci.area and is_managed(src) and src:IsCursorOverWindow() then
+		cc, w, h, own = src, ci.area.w, ci.area.h, ci.area
+	elseif cfg.drop_to_cursor then
+		cc = find_target_bag(src)
+		if cc then
+			w, h = item_wh(ci.section)
+		end
+	end
+	if not cc or w > cc.cols or state(cc).temp then
+		hide_preview()
+		preview.last = nil
+		return
+	end
+
+	if cfg.fast_hit and not state(cc).fast_bad then
+		-- O(1) per frame: cell from arithmetic, and the overlays are only touched
+		-- when the target cell changes
+		local r, c = cursor_cell(cc)
+		if not r then
+			hide_preview()
+			preview.last = nil
+			return
+		end
+		c = clamp_col(c, w, cc.cols)
+		local key = src.ID .. ">" .. cc.ID .. "|" .. r .. "|" .. c
+		if preview.last == key and preview.active then
+			return
+		end
+		preview.last = key
+		show_preview(src, cc, r, c, w, h, own)
+		return
+	end
+
+	-- Scan path: recompute only when the cursor, the scroll or the target changes
+	local cp = GetCursorPosition()
+	local key = src.ID .. ">" .. cc.ID .. "|" .. math.floor(cp.x) .. "|" .. math.floor(cp.y) .. "|" .. math.floor(cc.scroll:GetCurrentScrollPos())
+	if preview.last == key then
+		return
+	end
+	preview.last = key
+
+	local r, c = cursor_cell_scan(cc)
+	if not r then
+		hide_preview()
+		return
+	end
+	show_preview(src, cc, r, clamp_col(c, w, cc.cols), w, h, own)
+end
+
+-- Mouse button released (from mine.On_Drag, BEFORE the inventory's own drop
+-- handling). cc is the container the drag started in. Either moves the cell right
+-- away (same bag), or leaves a `pending` target that place_item() picks up a
+-- moment later, when the inventory has transferred the item to the bag.
+local function handle_drop(cc)
+	local hidx = cc.hold.idx
+	local ci = cc.cell[hidx]
+	if not (ci and ci.ID and ci:IsShown()) then
+		return
+	end
+
+	-- Rearranging inside a managed bag
+	if ci.area and is_managed(cc) and cc:IsCursorOverWindow() then
+		if cursor_over_other_cell(cc, hidx) then
+			return -- dropped on another item: inventory handles it (attach, load, charge...)
+		end
+
+		-- A drop on empty space of the same bag must never reach the inventory's
+		-- drag&drop handler (it could e.g. move the item to the opened stash).
+		cc.hover.idx = hidx
+
+		if state(cc).temp then
+			log("moves are disabled while the filter shows selected items at the top")
+			return
+		end
+
+		local r, c = cursor_cell_exact(cc)
+		log("drop inside %s: cursor cell %s,%s", cc.ID, tostring(r), tostring(c))
+		if r and move_cell(cc, ci, r, c) then
+			if cc.owner and cc.owner.PlaySND then
+				cc.owner:PlaySND(snd_move)
+			end
+		end
+		return
+	end
+
+	-- Dragged from another container onto empty space of a managed bag
+	if cfg.drop_to_cursor then
+		local target = find_target_bag(cc)
+		if target and not state(target).temp and not cursor_over_other_cell(target) then
+			local r, c = cursor_cell_exact(target)
+			if r then
+				local t = time_global()
+				pending[ci.ID] = { bag = target.ID, r = r, c = c, t = t }
+				if ci.childs then
+					for cid, _ in pairs(ci.childs) do
+						pending[cid] = { bag = target.ID, r = r, c = c, t = t }
+					end
+				end
+				log("drop target for %s: %s %s,%s", ci.ID, target.ID, r, c)
+			end
+		end
+	end
+end
+
+-------------------------------------------------------------------------------
+-- Wrappers
+-------------------------------------------------------------------------------
+local CC = utils_ui.UICellContainer
+local orig = {}
+local mine = {}
+local ensure_reset_button -- defined with reset_layout() below
+
+-- An item got its cell: drop its reservation and remember the position.
+local function after_add(cc, obj, indx)
+	res_remove(state(cc), obj:id())
+	if indx then
+		record_cell(cc, cc.cell[indx])
+	end
+end
+
+-- Same logic as the original AddItem, with a custom placement function
+-- instead of FindFreeCell. record = remember the position.
+local function add_with(self, obj, sec, info, placer, record)
+	local id = self:GetID(obj, sec, true)
+	if self.indx_id[id] then
+		return
+	end
+
+	local ci = self:FindSimilar(obj, sec)
+	if ci then
+		if ci:AddChild(obj) then
+			self:AddIndex(id, sec, ci.indx)
+			self:Callback("On_CC_Add", self.ID, ci.indx, false)
+			if record then
+				after_add(self, obj, ci.indx)
+			end
+			return ci.indx
+		end
+		return
+	end
+
+	local area = placer(self, obj, sec)
+	if area then
+		local indx = self.idxer + 1
+		if self:AddItemInCell(obj, sec, indx, area) then
+			self:AddIndex(id, sec, indx)
+			self.idxer = indx
+			if info then
+				self.cell[indx].flags.info = info
+			end
+			self:Callback("On_CC_Add", self.ID, indx, true)
+			if record then
+				after_add(self, obj, indx)
+			end
+			return indx
+		end
+	end
+end
+
+-- The inventory (re)builds a bag from scratch: on open, on a tab filter change,
+-- after "Reset backpack layout", and whenever the UI resets its inventories.
+-- t = items from ParseInventory. Decides the mode of this pass (st.temp /
+-- st.native / saved layout), then lets the original Reinit sort the items and
+-- call AddItem for each of them - which comes back to mine.AddItem below.
+function mine.Reinit(self, t, tf)
+	if is_actor_bag(self) then
+		ensure_reset_button(self.owner)
+	end
+	if not (t and is_managed(self)) then
+		return orig.Reinit(self, t, tf)
+	end
+
+	if preview.active and preview.cc and preview.cc.ID == self.ID then
+		hide_preview()
+	end
+
+	local st = state(self)
+	st.temp = is_temp_view(self)
+	st.top_end = 0
+	st.origin = nil
+
+	-- "Selected items at the top": a temporary layout, nothing is saved
+	if st.temp then
+		st.native = false
+		res_clear(st)
+		log("Reinit %s | temporary filter view", self.ID)
+
+		-- with dimming on, t has every item: selected ones first, the rest below
+		local rest = {}
+		if cfg.filter_dim and not tf then
+			local sel = {}
+			for _, obj in ipairs(t) do
+				if is_dimmed(self.owner, obj:section()) then
+					rest[#rest + 1] = obj
+				else
+					sel[#sel + 1] = obj
+				end
+			end
+			t = sel
+		end
+
+		orig.Reinit(self, t, tf)
+		st.top_end = self.row_end
+
+		if #rest > 0 then
+			self.ignore_scroll = true
+			local order = spairs and self.GetSortMethod and self:GetSortMethod()
+			if order then
+				for _, obj in spairs(rest, order) do
+					self:AddItem(obj)
+				end
+			else
+				for _, obj in ipairs(rest) do
+					self:AddItem(obj)
+				end
+			end
+			self.ignore_scroll = false
+			self:Scroll_Reinit()
+		end
+		return
+	end
+
+	local saved = layout[self.ID]
+	-- Nothing saved yet (first run / after reset): let the normal sorter lay the
+	-- bag out once, and remember that layout.
+	st.native = not (saved and next(saved))
+	if st.native then
+		res_clear(st)
+	else
+		build_reservations(self, st)
+	end
+	log("Reinit %s | native: %s", self.ID, tostring(st.native))
+
+	orig.Reinit(self, t, tf)
+	st.native = false
+end
+
+-- One item is added to a bag: for every item during Reinit, and on its own when
+-- an item appears while the inventory is open (looted, unequipped, bought).
+function mine.AddItem(self, obj, sec, info)
+	if not (obj and is_managed(self)) then
+		return orig.AddItem(self, obj, sec, info)
+	end
+
+	sec = sec or obj:section()
+	local st = state(self)
+
+	-- Temporary filter view: selected items sorted as usual, dimmed ones below them
+	if st.temp then
+		if is_dimmed(self.owner, sec) then
+			return add_with(self, obj, sec, info, place_below_top, false)
+		end
+		return orig.AddItem(self, obj, sec, info)
+	end
+
+	if st.native then
+		local indx = orig.AddItem(self, obj, sec, info)
+		after_add(self, obj, indx)
+		return indx
+	end
+
+	return add_with(self, obj, sec, info, place_item, true)
+end
+
+-- set = true: drag start (idx = cell) or drop (idx = false), from mouse events.
+-- set = nil:  every frame from UICellContainer:Update while the UI is shown.
+function mine.On_Drag(self, idx, tg, set)
+	-- Drag start / drop
+	if set then
+		if preview.active or preview.last then
+			hide_preview()
+			preview.last = nil
+		end
+		if idx then
+			reset_calibration(self.owner) -- new drag: measure the bag position again
+		end
+		if (not idx) and cfg.enabled and self.hold.idx and self.hold.ico and self.hold.ico:IsShown() then
+			local ok, e = pcall(handle_drop, self)
+			if not ok then
+				err("drop handling failed: %s", tostring(e))
+			end
+		end
+		return orig.On_Drag(self, idx, tg, set)
+	end
+
+	-- Every frame (called from UICellContainer:Update)
+	local ret = orig.On_Drag(self, idx, tg, set)
+	if self.hold.idx and self.hold.ico and self.hold.ico:IsShown() then
+		if cfg.enabled and cfg.preview then
+			local ok, e = pcall(update_preview, self)
+			if not ok then
+				hide_preview()
+				err("drag preview failed: %s", tostring(e))
+			end
+		end
+	elseif preview.active and preview.src == self.ID then
+		hide_preview() -- the drag ended without a drop (inventory closed, etc.)
+		preview.last = nil
+	end
+	return ret
+end
+
+-- Installed once, at script load; actor_on_first_update() checks they are still in place.
+for name, fn in pairs(mine) do
+	orig[name] = CC[name]
+	CC[name] = fn
+end
+
+-------------------------------------------------------------------------------
+-- Filter dimming: the sorting tab keeps every item in the backpack and makes
+-- the ones that do not match semi-transparent.
+-------------------------------------------------------------------------------
+local CI = utils_ui.UICellItem
+local orig_ci_update = CI.Update
+
+-- The game's "hide" colour, or the same thing with the opacity from the settings
+local function dim_cell(ci)
+	ci:Colorize("hide")
+	if byte(cfg.dim_alpha, DIM_ALPHA_GAME) == DIM_ALPHA_GAME then
+		return
+	end
+	local clr = CLR_DIM
+	if ci.ico then ci.ico:SetTextureColor(clr) end
+	if ci.ico_scope then ci.ico_scope:SetTextureColor(clr) end
+	if ci.ico_sil then ci.ico_sil:SetTextureColor(clr) end
+	if ci.ico_gl then ci.ico_gl:SetTextureColor(clr) end
+	if ci.layer then
+		for i = 1, #ci.layer do
+			ci.layer[i]:SetTextureColor(clr)
+		end
+	end
+	if ci.shadow then
+		ci.shadow:SetTextureColor(CLR_DIM_SHADOW)
+	end
+end
+
+-- Every refresh of a cell (when it is filled and whenever the inventory updates
+-- it). The original resets the icon colour, so the dimming is re-applied each time.
+function CI.Update(self, obj)
+	local ret = orig_ci_update(self, obj)
+	if ret and cfg.filter_dim and self.section and self.container
+		and is_actor_bag(self.container) and is_dimmed(self.container.owner, self.section) then
+		dim_cell(self)
+	end
+	return ret
+end
+
+local UII = ui_inventory.UIInventory
+local orig_parse = UII.ParseInventory
+local orig_putall = UII.LMode_PutAll
+local in_putall = false
+
+-- The player's backpack lists ignore the tab filter when dimming is on
+function UII.ParseInventory(self, npc, all, id_list, ignore_kind)
+	if cfg.filter_dim and npc and db.actor and npc:id() == db.actor:id() then
+		ignore_kind = true
+	end
+	return orig_parse(self, npc, all, id_list, ignore_kind)
+end
+
+-- "Put all" still moves only the selected (not dimmed) items, as with the vanilla filter
+function UII.LMode_PutAll(self, ...)
+	in_putall = true
+	local ok, e = pcall(orig_putall, self, ...)
+	in_putall = false
+	if not ok then
+		error(e, 0)
+	end
+end
+
+-- Callback sent by UIInventory:Cond_Move for every item the UI is about to move.
+local function on_item_before_move(flags, _npc_id, obj, _mode, _bag)
+	if in_putall and obj and cfg.filter_dim then
+		local gui = ui_inventory.GUI
+		if gui and is_dimmed(gui, obj:section()) then
+			flags.ret_value = false
+		end
+	end
+end
+
+-------------------------------------------------------------------------------
+-- Reset layout: the button next to the sorting tabs, and the context menu
+-- option (that one needs custom_functor_autoinject)
+-------------------------------------------------------------------------------
+-- Button / context menu action, also callable from the console. Forgets the layout and
+-- rebuilds the open bag: the next Reinit runs in "native" mode and records a
+-- fresh layout from the game's sorter.
+function reset_layout()
+	layout["actor_bag"] = nil
+	layout["actor_trade_bag"] = nil
+	pending = {}
+	local gui = ui_inventory and ui_inventory.GUI
+	if gui and gui:IsShown() then
+		if gui.mode == "loot" then
+			gui:LMode_ResetInventories()
+		elseif gui.mode == "inventory" or gui.mode == "repair" then
+			gui:IMode_ResetInventories()
+		elseif gui.mode == "trade" and gui.sort_btn and gui.On_Sort then
+			-- the trade window keeps the items put up for trade only when it is
+			-- rebuilt by On_Sort, so "press" the current tab again
+			for i = 1, #gui.sort_btn do
+				if gui.sort_btn[i]:GetCheck() then
+					gui:On_Sort(i)
+					break
+				end
+			end
+		end
+	end
+end
+
+local BTN_XML  = "ui_manual_inv_layout.xml"
+local BTN_NAME = "mil_reset"
+
+local function on_reset_button()
+	if cfg.enabled then
+		reset_layout()
+	end
+end
+
+-- Called by mine.Reinit for the player's bags. The first call creates the button
+-- in the inventory window (the window is built once per game session, possibly
+-- before this script could hook its construction, so it is done lazily); every
+-- call shows or hides it according to the settings. The button is a child of
+-- the window that holds the sorter, placed right after the last sorting tab.
+function ensure_reset_button(gui)
+	if gui.mil_reset_btn == nil then
+		gui.mil_reset_btn = false -- one attempt only
+		local tabs, sorter, parent = gui.sort_btn, gui.sort_dialog, gui.equ_dialog
+		local last = tabs and tabs[#tabs]
+		if last and sorter and parent and CScriptXmlInit and ui_events and gui.Register and gui.AddCallback then
+			local ok, e = pcall(function()
+				local xml = CScriptXmlInit()
+				xml:ParseFile(BTN_XML)
+				local btn = xml:Init3tButton("reset_btn", parent)
+				local sp, lp = sorter:GetWndPos(), last:GetWndPos()
+				local x, y = sp.x + lp.x + last:GetWidth(), sp.y + lp.y
+				btn:SetWndPos(V(x, y))
+				gui:Register(btn, BTN_NAME)
+				gui:AddCallback(BTN_NAME, ui_events.BUTTON_CLICKED, on_reset_button, gui)
+				gui.mil_reset_btn = btn
+				log("reset button created at %s, %s", x, y)
+			end)
+			if not ok then
+				err("reset button was not created: %s", tostring(e))
+			end
+		else
+			log("reset button: the inventory window has no sorting tabs")
+		end
+	end
+	local btn = gui.mil_reset_btn
+	if btn then
+		btn:Show(cfg.enabled and cfg.reset_button and true or false)
+	end
+end
+
+local function functor_cond(_obj, bag, mode)
+	return cfg.enabled and bag == "actor_bag" and (mode == "inventory" or mode == "loot")
+end
+
+local function functor_name(_obj, _bag, _mode)
+	return "st_mil_reset_layout"
+end
+
+local function functor_action(_obj, _bag, _mode)
+	reset_layout()
+end
+
+-------------------------------------------------------------------------------
+-- Settings, save/load, callbacks
+-------------------------------------------------------------------------------
+-- Called by MCM (if installed) while it builds its menu, before a game is loaded.
+-- Only describes the options; the values are read in load_settings().
+function on_mcm_load()
+	return {
+		id = MOD_ID, sh = true, gr = {
+			{ id = "title", type = "slide", link = "ui_options_slider_economy_diff", text = "ui_mcm_title_manual_inv_layout", size = {512, 50}, spacing = 20 },
+			{ id = "enabled",        type = "check", val = 1, def = true },
+			{ id = "trade_bag",      type = "check", val = 1, def = true },
+			{ id = "append_new",     type = "check", val = 1, def = false },
+			{ id = "drop_to_cursor", type = "check", val = 1, def = true },
+			{ id = "preview",        type = "check", val = 1, def = true },
+			{ id = "line", type = "line" },
+			{ id = "filter_dim",     type = "check", val = 1, def = true },
+			{ id = "filter_top",     type = "check", val = 1, def = false },
+			{ id = "line", type = "line" },
+			{ id = "fast_hit",       type = "check", val = 1, def = true },
+			{ id = "debug",          type = "check", val = 1, def = false },
+			{ id = "reset_button",   type = "check", val = 1, def = true },
+			{ id = "line", type = "line" },
+			{ id = "free_r",    type = "track", val = 2, min = 0, max = 255, step = 1, def = 100 },
+			{ id = "free_g",    type = "track", val = 2, min = 0, max = 255, step = 1, def = 255 },
+			{ id = "free_b",    type = "track", val = 2, min = 0, max = 255, step = 1, def = 150 },
+			{ id = "free_a",    type = "track", val = 2, min = 0, max = 255, step = 1, def = 30 },
+			{ id = "block_r",   type = "track", val = 2, min = 0, max = 255, step = 1, def = 255 },
+			{ id = "block_g",   type = "track", val = 2, min = 0, max = 255, step = 1, def = 50 },
+			{ id = "block_b",   type = "track", val = 2, min = 0, max = 255, step = 1, def = 50 },
+			{ id = "block_a",   type = "track", val = 2, min = 0, max = 255, step = 1, def = 40 },
+			{ id = "dim_alpha", type = "track", val = 2, min = 0, max = 255, step = 1, def = 70 },
+		}
+	}
+end
+
+-- actor_on_first_update and every on_option_change (MCM "apply"). Until the first
+-- call cfg holds the defaults, which is also the state without MCM.
+local function load_settings()
+	if ui_mcm and ui_mcm.get then
+		for k, _ in pairs(cfg) do
+			local v = ui_mcm.get(MOD_ID .. "/" .. k)
+			if v ~= nil then
+				cfg[k] = v
+			end
+		end
+	end
+	rebuild_colors()
+end
+
+-- The game is being saved. Entries of items the player no longer carries are
+-- dropped here (and only here), so `layout` does not grow over a long game.
+local function save_state(m_data)
+	local actor_id = db.actor and db.actor:id()
+	local bags = {}
+	for bag, t in pairs(layout) do
+		local kept, n = {}, 0
+		for id, p in pairs(t) do
+			local obj = level.object_by_id(id)
+			local parent = obj and obj:parent()
+			if parent and parent:id() == actor_id and obj:section() == p[3] then
+				kept[id] = p
+				n = n + 1
+			end
+		end
+		layout[bag] = kept
+		if n > 0 then
+			bags[bag] = kept
+		end
+	end
+	m_data[SAVE_KEY] = { v = 1, bags = bags }
+end
+
+-- A save was loaded (also a new game): replaces the layout of the previous game.
+local function load_state(m_data)
+	local d = m_data[SAVE_KEY]
+	layout = (d and d.bags) or {}
+	pending = {}
+end
+
+-- First update of the actor after a load: every script has been loaded and has
+-- applied its patches by now, so this is where the settings are read and the
+-- wrappers verified.
+local function actor_on_first_update()
+	load_settings()
+	for name, fn in pairs(mine) do
+		if CC[name] ~= fn then
+			err("UICellContainer.%s was replaced by another script after this one; manual layout may not work", name)
+		end
+	end
+end
+
+-- Entry point: the game calls on_game_start() of every script once per game
+-- session, after all scripts are loaded and before the save is read.
+function on_game_start()
+	RegisterScriptCallback("save_state", save_state)
+	RegisterScriptCallback("load_state", load_state)
+	RegisterScriptCallback("on_option_change", load_settings)
+	RegisterScriptCallback("actor_on_first_update", actor_on_first_update)
+	RegisterScriptCallback("ActorMenu_on_item_before_move", on_item_before_move)
+
+	if custom_functor_autoinject and custom_functor_autoinject.add_functor then
+		custom_functor_autoinject.add_functor("mil_reset_layout", functor_cond, functor_name, nil, functor_action, true)
+	end
+end
+
+-------------------------------------------------------------------------------
+-- Test hook: unit tests set MIL_UNIT_TEST before loading the script to reach
+-- the local functions. Never set in the game.
+-------------------------------------------------------------------------------
+if rawget(_G, "MIL_UNIT_TEST") then
+	_internals = {
+		cfg = cfg,
+		get_layout = function() return layout end,
+		set_layout = function(t) layout = t end,
+		get_pending = function() return pending end,
+		preview = preview,
+		dim_cell = dim_cell,
+		ensure_reset_button = ensure_reset_button,
+		colors = function() return CLR_FREE, CLR_BLOCK, CLR_DIM, CLR_DIM_SHADOW end,
+		managed_ids = managed_ids,
+		is_actor_bag = is_actor_bag,
+		is_managed = is_managed,
+		state = state,
+		filter_kinds = filter_kinds,
+		kind_of = kind_of,
+		is_dimmed = is_dimmed,
+		is_temp_view = is_temp_view,
+		item_wh = item_wh,
+		clamp_col = clamp_col,
+		ensure_rows = ensure_rows,
+		recompute_row_end = recompute_row_end,
+		res_clear = res_clear,
+		res_add = res_add,
+		res_remove = res_remove,
+		res_overlap = res_overlap,
+		build_reservations = build_reservations,
+		get_saved = get_saved,
+		record_cell = record_cell,
+		first_block = first_block,
+		scan_free = scan_free,
+		try_take = try_take,
+		place_item = place_item,
+		place_below_top = place_below_top,
+		pitch = pitch,
+		cursor_cell_scan = cursor_cell_scan,
+		cursor_cell_fast = cursor_cell_fast,
+		cursor_cell = cursor_cell,
+		cursor_cell_exact = cursor_cell_exact,
+		calibrate = calibrate,
+		reset_calibration = reset_calibration,
+		cursor_over_other_cell = cursor_over_other_cell,
+		position_cell = position_cell,
+		move_cell = move_cell,
+		show_preview = show_preview,
+		hide_preview = hide_preview,
+		on_item_before_move = on_item_before_move,
+		save_state = save_state,
+		load_state = load_state,
+	}
+end

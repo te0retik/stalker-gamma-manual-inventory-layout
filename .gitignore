@@ -1,0 +1,6 @@
+dist/
+.lua/
+.love/
+.lua-defs/
+.game-res/
+.DS_Store

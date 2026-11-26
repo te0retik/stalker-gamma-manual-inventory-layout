@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="windows-1251"?>
+<!-- Manual Inventory Layout: controls the script adds to the inventory window.
+     The position is set by the script (right of the last sorting tab); the size
+     and the look match the sorting tab buttons of ui_inventory.xml: an icon
+     without text, black when idle and white when pressed (the texture states are
+     in textures_descr/ui_manual_inv_layout.xml). -->
+<w>
+	<reset_btn x="0" y="0" width="23" height="29" stretch="1" hint="st_mil_reset_btn_hint">
+		<texture>ui_mil_btn_reset</texture>
+	</reset_btn>
+</w>

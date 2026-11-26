@@ -1,0 +1,129 @@
+<?xml version="1.0" encoding="windows-1251"?>
+<string_table>
+	<string id="st_mil_reset_layout">
+		<text>Упорядочить рюкзак (сбросить раскладку)</text>
+	</string>
+	<string id="ui_mcm_menu_manual_inv_layout">
+		<text>Ручная раскладка рюкзака</text>
+	</string>
+	<string id="ui_mcm_title_manual_inv_layout">
+		<text>Ручная раскладка рюкзака</text>
+	</string>
+	<string id="ui_mcm_manual_inv_layout_enabled">
+		<text>Включить ручную раскладку</text>
+	</string>
+	<string id="ui_mcm_manual_inv_layout_enabled_desc">
+		<text>Вещи остаются на своих местах. Перетащите предмет на пустое место, чтобы переложить его. Если выключить, рюкзак сортируется как обычно (сохранённые позиции не удаляются).</text>
+	</string>
+	<string id="ui_mcm_manual_inv_layout_trade_bag">
+		<text>Также в окне торговли</text>
+	</string>
+	<string id="ui_mcm_manual_inv_layout_trade_bag_desc">
+		<text>Отдельная ручная раскладка рюкзака в окне торговли.</text>
+	</string>
+	<string id="ui_mcm_manual_inv_layout_append_new">
+		<text>Новые вещи в конец</text>
+	</string>
+	<string id="ui_mcm_manual_inv_layout_append_new_desc">
+		<text>Класть новые вещи ниже всех остальных, а не в первую свободную дырку.</text>
+	</string>
+	<string id="ui_mcm_manual_inv_layout_drop_to_cursor">
+		<text>Класть туда, куда отпустил</text>
+	</string>
+	<string id="ui_mcm_manual_inv_layout_drop_to_cursor_desc">
+		<text>Вещи, перетащенные из тайника, трупа или слота снаряжения, встают туда, где их отпустили (если хватает места).</text>
+	</string>
+	<string id="ui_mcm_manual_inv_layout_preview">
+		<text>Подсветка клеток при перетаскивании</text>
+	</string>
+	<string id="ui_mcm_manual_inv_layout_preview_desc">
+		<text>Пока тащите предмет над рюкзаком, показывать клетки, которые он займёт (зелёные), и клетки, которые мешают (красные).</text>
+	</string>
+	<string id="ui_mcm_manual_inv_layout_filter_dim">
+		<text>Фильтр: остальные вещи полупрозрачные</text>
+	</string>
+	<string id="ui_mcm_manual_inv_layout_filter_dim_desc">
+		<text>Вкладка-фильтр не прячет остальные вещи, а делает их полупрозрачными. Раскладка не меняется. "Положить всё" по-прежнему кладёт только выбранные вещи.</text>
+	</string>
+	<string id="ui_mcm_manual_inv_layout_filter_top">
+		<text>Фильтр: выбранные вещи вверху</text>
+	</string>
+	<string id="ui_mcm_manual_inv_layout_filter_top_desc">
+		<text>Выкл.: выбранные вещи остаются на своих местах. Вкл.: пока выбрана вкладка, они собираются наверху (полупрозрачные ниже). Ваша раскладка не меняется, перекладывать вещи в этом виде нельзя.</text>
+	</string>
+	<string id="ui_mcm_manual_inv_layout_fast_hit">
+		<text>Быстрый расчёт клетки под курсором</text>
+	</string>
+	<string id="ui_mcm_manual_inv_layout_fast_hit_desc">
+		<text>Положение рюкзака измеряется один раз за перетаскивание, дальше клетка под курсором считается напрямую. Выключите, если вещи встают не в ту клетку, на которую указывает курсор.</text>
+	</string>
+	<string id="ui_mcm_manual_inv_layout_debug">
+		<text>Отладочный лог</text>
+	</string>
+	<string id="ui_mcm_manual_inv_layout_debug_desc">
+		<text>Писать сообщения [MIL] в консоль и лог-файл.</text>
+	</string>
+	<string id="ui_mcm_manual_inv_layout_free_r">
+		<text>Свободная клетка: красный</text>
+	</string>
+	<string id="ui_mcm_manual_inv_layout_free_r_desc">
+		<text>Цвет клеток, которые предмет займёт при перетаскивании: красная составляющая (0-255).</text>
+	</string>
+	<string id="ui_mcm_manual_inv_layout_free_g">
+		<text>Свободная клетка: зелёный</text>
+	</string>
+	<string id="ui_mcm_manual_inv_layout_free_g_desc">
+		<text>Цвет клеток, которые предмет займёт: зелёная составляющая (0-255).</text>
+	</string>
+	<string id="ui_mcm_manual_inv_layout_free_b">
+		<text>Свободная клетка: синий</text>
+	</string>
+	<string id="ui_mcm_manual_inv_layout_free_b_desc">
+		<text>Цвет клеток, которые предмет займёт: синяя составляющая (0-255).</text>
+	</string>
+	<string id="ui_mcm_manual_inv_layout_free_a">
+		<text>Свободная клетка: непрозрачность</text>
+	</string>
+	<string id="ui_mcm_manual_inv_layout_free_a_desc">
+		<text>0 - подсветки не видно, 255 - сплошной цвет.</text>
+	</string>
+	<string id="ui_mcm_manual_inv_layout_block_r">
+		<text>Занятая клетка: красный</text>
+	</string>
+	<string id="ui_mcm_manual_inv_layout_block_r_desc">
+		<text>Цвет клеток, которые мешают положить предмет: красная составляющая (0-255).</text>
+	</string>
+	<string id="ui_mcm_manual_inv_layout_block_g">
+		<text>Занятая клетка: зелёный</text>
+	</string>
+	<string id="ui_mcm_manual_inv_layout_block_g_desc">
+		<text>Цвет клеток, которые мешают: зелёная составляющая (0-255).</text>
+	</string>
+	<string id="ui_mcm_manual_inv_layout_block_b">
+		<text>Занятая клетка: синий</text>
+	</string>
+	<string id="ui_mcm_manual_inv_layout_block_b_desc">
+		<text>Цвет клеток, которые мешают: синяя составляющая (0-255).</text>
+	</string>
+	<string id="ui_mcm_manual_inv_layout_block_a">
+		<text>Занятая клетка: непрозрачность</text>
+	</string>
+	<string id="ui_mcm_manual_inv_layout_block_a_desc">
+		<text>0 - подсветки не видно, 255 - сплошной цвет.</text>
+	</string>
+	<string id="ui_mcm_manual_inv_layout_dim_alpha">
+		<text>Фильтр: непрозрачность остальных вещей</text>
+	</string>
+	<string id="ui_mcm_manual_inv_layout_dim_alpha_desc">
+		<text>Насколько видны вещи, не подходящие под выбранную вкладку: 0 - не видны, 255 - как обычно. 70 - как у скрытых вещей в самой игре.</text>
+	</string>
+	<string id="st_mil_reset_btn_hint">
+		<text>Отсортировать рюкзак как в игре без мода (ручная раскладка забывается)</text>
+	</string>
+	<string id="ui_mcm_manual_inv_layout_reset_button">
+		<text>Кнопка сброса рядом с вкладками сортировки</text>
+	</string>
+	<string id="ui_mcm_manual_inv_layout_reset_button_desc">
+		<text>Добавляет кнопку справа от вкладок сортировки: она забывает ручную раскладку и сортирует рюкзак так, как это делает игра без мода. После изменения настройки откройте инвентарь заново.</text>
+	</string>
+</string_table>

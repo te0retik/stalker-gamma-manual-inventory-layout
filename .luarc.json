@@ -1,0 +1,23 @@
+{
+  "$schema": "https://raw.githubusercontent.com/LuaLS/vscode-lua/master/setting/schema.json",
+  "runtime": {
+    "version": "LuaJIT"
+  },
+  "workspace": {
+    "library": [
+      ".lua-defs/anomaly-definitions/library"
+    ],
+    "checkThirdParty": false,
+    "ignoreDir": [
+      ".lua",
+      ".love",
+      "dist"
+    ]
+  },
+  "diagnostics": {
+    "disable": [
+      "lowercase-global",
+      "undefined-global"
+    ]
+  }
+}

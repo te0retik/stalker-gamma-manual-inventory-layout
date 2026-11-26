@@ -1,0 +1,129 @@
+<?xml version="1.0" encoding="windows-1251"?>
+<string_table>
+	<string id="st_mil_reset_layout">
+		<text>Re-sort backpack (reset layout)</text>
+	</string>
+	<string id="ui_mcm_menu_manual_inv_layout">
+		<text>Manual Inventory Layout</text>
+	</string>
+	<string id="ui_mcm_title_manual_inv_layout">
+		<text>Manual Inventory Layout</text>
+	</string>
+	<string id="ui_mcm_manual_inv_layout_enabled">
+		<text>Enable manual layout</text>
+	</string>
+	<string id="ui_mcm_manual_inv_layout_enabled_desc">
+		<text>Items keep their place in the backpack. Drag an item onto an empty spot to move it. When disabled, the backpack is sorted as usual (saved positions are kept).</text>
+	</string>
+	<string id="ui_mcm_manual_inv_layout_trade_bag">
+		<text>Also in the trade window</text>
+	</string>
+	<string id="ui_mcm_manual_inv_layout_trade_bag_desc">
+		<text>Use a separate manual layout for your backpack in the trade window.</text>
+	</string>
+	<string id="ui_mcm_manual_inv_layout_append_new">
+		<text>New items go to the end</text>
+	</string>
+	<string id="ui_mcm_manual_inv_layout_append_new_desc">
+		<text>Put new items below everything else instead of the first free gap.</text>
+	</string>
+	<string id="ui_mcm_manual_inv_layout_drop_to_cursor">
+		<text>Drop where the cursor is</text>
+	</string>
+	<string id="ui_mcm_manual_inv_layout_drop_to_cursor_desc">
+		<text>Items dragged in from a stash, a body or an equipment slot are placed where you drop them, if there is room.</text>
+	</string>
+	<string id="ui_mcm_manual_inv_layout_preview">
+		<text>Highlight cells while dragging</text>
+	</string>
+	<string id="ui_mcm_manual_inv_layout_preview_desc">
+		<text>While you drag an item over the backpack, show the cells it will take (green) and the cells that block it (red).</text>
+	</string>
+	<string id="ui_mcm_manual_inv_layout_filter_dim">
+		<text>Filter: dim other items</text>
+	</string>
+	<string id="ui_mcm_manual_inv_layout_filter_dim_desc">
+		<text>A sorting tab does not hide the other items, it makes them semi-transparent. The layout does not change. "Put all" still moves only the selected items.</text>
+	</string>
+	<string id="ui_mcm_manual_inv_layout_filter_top">
+		<text>Filter: selected items at the top</text>
+	</string>
+	<string id="ui_mcm_manual_inv_layout_filter_top_desc">
+		<text>Off: selected items stay in their places. On: they are gathered at the top (dimmed items below them) for as long as the tab is selected; your layout is not changed and items cannot be moved in this view.</text>
+	</string>
+	<string id="ui_mcm_manual_inv_layout_fast_hit">
+		<text>Fast cursor-to-cell calculation</text>
+	</string>
+	<string id="ui_mcm_manual_inv_layout_fast_hit_desc">
+		<text>Measures the backpack position once per drag and then computes the cell under the cursor directly. Turn off if items land in a different cell than the cursor shows.</text>
+	</string>
+	<string id="ui_mcm_manual_inv_layout_debug">
+		<text>Debug log</text>
+	</string>
+	<string id="ui_mcm_manual_inv_layout_debug_desc">
+		<text>Print [MIL] messages to the console and the log file.</text>
+	</string>
+	<string id="ui_mcm_manual_inv_layout_free_r">
+		<text>Free cell: red</text>
+	</string>
+	<string id="ui_mcm_manual_inv_layout_free_r_desc">
+		<text>Colour of the cells the dragged item will take: red component (0-255).</text>
+	</string>
+	<string id="ui_mcm_manual_inv_layout_free_g">
+		<text>Free cell: green</text>
+	</string>
+	<string id="ui_mcm_manual_inv_layout_free_g_desc">
+		<text>Colour of the cells the item will take: green component (0-255).</text>
+	</string>
+	<string id="ui_mcm_manual_inv_layout_free_b">
+		<text>Free cell: blue</text>
+	</string>
+	<string id="ui_mcm_manual_inv_layout_free_b_desc">
+		<text>Colour of the cells the item will take: blue component (0-255).</text>
+	</string>
+	<string id="ui_mcm_manual_inv_layout_free_a">
+		<text>Free cell: opacity</text>
+	</string>
+	<string id="ui_mcm_manual_inv_layout_free_a_desc">
+		<text>0 - invisible, 255 - solid colour.</text>
+	</string>
+	<string id="ui_mcm_manual_inv_layout_block_r">
+		<text>Blocked cell: red</text>
+	</string>
+	<string id="ui_mcm_manual_inv_layout_block_r_desc">
+		<text>Colour of the cells that block the drop: red component (0-255).</text>
+	</string>
+	<string id="ui_mcm_manual_inv_layout_block_g">
+		<text>Blocked cell: green</text>
+	</string>
+	<string id="ui_mcm_manual_inv_layout_block_g_desc">
+		<text>Colour of the cells that block the drop: green component (0-255).</text>
+	</string>
+	<string id="ui_mcm_manual_inv_layout_block_b">
+		<text>Blocked cell: blue</text>
+	</string>
+	<string id="ui_mcm_manual_inv_layout_block_b_desc">
+		<text>Colour of the cells that block the drop: blue component (0-255).</text>
+	</string>
+	<string id="ui_mcm_manual_inv_layout_block_a">
+		<text>Blocked cell: opacity</text>
+	</string>
+	<string id="ui_mcm_manual_inv_layout_block_a_desc">
+		<text>0 - invisible, 255 - solid colour.</text>
+	</string>
+	<string id="ui_mcm_manual_inv_layout_dim_alpha">
+		<text>Filter: opacity of the other items</text>
+	</string>
+	<string id="ui_mcm_manual_inv_layout_dim_alpha_desc">
+		<text>How visible the items that do not match the selected tab are: 0 - invisible, 255 - as usual. 70 is what the game uses for hidden items.</text>
+	</string>
+	<string id="st_mil_reset_btn_hint">
+		<text>Re-sort the backpack the way the game does (forgets the manual layout)</text>
+	</string>
+	<string id="ui_mcm_manual_inv_layout_reset_button">
+		<text>Reset button next to the sorting tabs</text>
+	</string>
+	<string id="ui_mcm_manual_inv_layout_reset_button_desc">
+		<text>Adds a button to the right of the sorting tabs: it forgets the manual layout and sorts the backpack the way the game does without the mod. The inventory has to be reopened after changing this.</text>
+	</string>
+</string_table>
