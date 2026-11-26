@@ -133,11 +133,14 @@ LÖVE 11.5 для macOS в `.love/` (в `.gitignore`), Makefile берёт ег�
 
 ## Открытые задачи
 
-1. **GitHub.** Репозиторий: https://github.com/te0retik/stalker-gamma-manual-inventory-layout (создан пользователем
-   26.11.2026), локальная папка — `~/proj/stalker-gamma-grid-inventory`, remote `origin` настроен. Коммитов ещё
-   нет: первый коммит и `git push -u origin main` — только по просьбе пользователя.
-   CI — `.github/workflows/check.yml`: jobs check → build → release (релиз только по пушу тега `v*` —
-   `git tag v0.1.0 && git push origin v0.1.0` — или ручным запуском workflow с вводом тега). На GitHub workflow ещё ни разу не запускался.
+1. **GitHub.** Репозиторий (публичный): https://github.com/te0retik/stalker-gamma-manual-inventory-layout,
+   локальная папка — `~/proj/stalker-gamma-grid-inventory` (имя осталось от первого названия репозитория),
+   remote `origin`, ветка `main`. CI — `.github/workflows/check.yml`: jobs check → build → release (релиз только
+   по пушу тега `v*` или ручным запуском workflow с вводом тега). Проверено 26.11.2026: пуш в `main` — check и
+   build зелёные; тег `v0.1.0-alpha.1` опубликовал pre-release с архивом. Замечание из CI: `actions/checkout@v4` и
+   `upload-artifact@v4` работают на устаревшем Node 20 — обновить мажорные версии.
+   После переноса папки проекта окружение `.lua/` надо пересобрать (`rm -rf .lua && make env`; на macOS может
+   понадобиться `export MACOSX_DEPLOYMENT_TARGET=<версия>`): в нём зашиты абсолютные пути.
 2. **Проверка в игре** по чек-листу в README («Проверка в игре»). Главные неизвестные:
    работает ли зонд `IsCursorOverWindow` у невидимого/только что показанного окна в `cc.st`;
    совпадают ли координаты `GetCursorPosition()` и окон (быстрый путь; есть автоматический откат);
